@@ -1,0 +1,130 @@
+// ============================================================================
+//  CatLean Client (Minecraft 1.21.11) — Open Reconstruction
+//  Self-contained offline build (no Fabric Loom / no network needed after
+//  running scripts/setup.sh once).
+//
+//  Layering:
+//   * src/main/java      — full decompiled + deobfuscated sources (reference)
+//   * tools/compileset.txt — the subset that currently compiles cleanly; it is
+//                           compiled from source and its classes replace the
+//                           prebuilt ones in the output jar
+//   * prebuilt/catlean-classes.jar — deobfuscated binary layer for the
+//                           remaining classes (identical semantics to the
+//                           official release, with decrypted constants inlined)
+//
+//  `gradle build` produces build/libs/catlean_1.21.11-v0.1.2-open.jar — an
+//  installable Fabric mod jar (intermediary namespace), drop-in compatible
+//  with the archived v0.1.2 release.
+// ============================================================================
+
+apply plugin: 'base'
+
+import java.nio.file.Files
+
+def mcNamed = file('minecraft/minecraft-1.21.11-named.jar')
+def prebuiltJar = file('prebuilt/catlean-classes.jar')
+def compileList = file('tools/compileset.txt')
+def outDir = file('build')
+def classesDir = new File(outDir, 'classes')
+def mergedDir = new File(outDir, 'merged')
+def jarNamed = new File(outDir, 'catlean-named-full.jar')
+def finalJar = new File(outDir, 'libs/catlean_1.21.11-v0.1.2-open.jar')
+
+def dependencyJars = files(
+        file('libs/kotlin-stdlib-2.2.20.jar'),
+        file('libs/kotlinx-serialization-core-1.9.0.jar'),
+        file('libs/kotlinx-serialization-json-1.9.0.jar'),
+        file('libs/sponge-mixin-0.17.5+mixin.0.8.7.jar'),
+        file('libs/mixinextras-common-0.5.5.jar'),
+        file('libs/guava-33.5.0-jre.jar'),
+        file('libs/failureaccess-1.0.3.jar'),
+        file('libs/netty-common-4.2.7.Final.jar'),
+        file('libs/netty-transport-4.2.7.Final.jar'),
+        file('libs/netty-buffer-4.2.7.Final.jar'),
+        file('libs/lwjgl-3.3.3.jar'),
+        file('libs/lwjgl-glfw-3.3.3.jar'),
+        file('libs/gson-2.13.2.jar'),
+        file('libs/fastutil-8.5.18.jar'),
+        file('libs/annotations-26.0.2.jar'),
+        file('libs/slf4j-api-2.0.17.jar'),
+        file('libs/fabric-loader.jar'),
+        mcNamed
+)
+
+task checkEnvironment {
+    doLast {
+        if (!mcNamed.exists() || dependencyJars.any { !it.exists() }) {
+            throw new GradleException(
+                "Build dependencies missing. Run scripts/setup.sh once to download " +
+                "Minecraft 1.21.11 (named) and the library jars into ./minecraft and ./libs.")
+        }
+        if (!prebuiltJar.exists()) throw new GradleException("prebuilt/catlean-classes.jar missing")
+        if (!compileList.exists()) throw new GradleException("tools/compileset.txt missing")
+    }
+}
+
+task cleanBuildDir(type: Delete) { delete outDir }
+
+task makeDirs {
+    doLast { classesDir.mkdirs(); mergedDir.mkdirs() }
+}
+
+task compileSubset(type: JavaCompile, dependsOn: [checkEnvironment, cleanBuildDir, makeDirs]) {
+    source = files(compileList.readLines().collect { file('src/main/java/' + it.trim()) })
+    classpath = dependencyJars
+    destinationDirectory = classesDir
+    sourceCompatibility = '21'
+    targetCompatibility = '21'
+    options.encoding = 'UTF-8' 
+    options.compilerArgs = ['-proc:none', '-nowarn']
+}
+
+task mergeClasses(dependsOn: compileSubset) {
+    inputs.file prebuiltJar
+    outputs.dir mergedDir
+    doLast {
+        copy { from classesDir into mergedDir }
+        // prebuilt classes except the ones recompiled from source
+        def tmp = new File(outDir, 'prebuilt-unzip')
+        tmp.mkdirs()
+        copy { from zipTree(prebuiltJar); into tmp; include 'su/**' }
+        fileTree(classesDir).each { fcd ->
+            if (fcd.name.endsWith('.class')) {
+                def rel = classesDir.toPath().relativize(fcd.toPath()).toString() - '.class'
+                def pc = new File(tmp, rel + '.class')
+                if (pc.exists()) pc.delete()
+            }
+        }
+        copy { from new File(tmp, 'su'); into mergedDir }
+    }
+}
+
+task namedJar(type: Zip, dependsOn: mergeClasses) {
+    archiveFileName = 'catlean-named-full.jar'
+    destinationDirectory = outDir
+    from mergedDir
+    from 'src/main/resources'
+    from(zipTree(prebuiltJar)) {
+        include 'kotlin/**', 'kotlinx/**', 'io/**', 'org/**', 'com/**', 'dev/**', 'mediaplayerinfo/**', 'META-INF/**'
+    }
+}
+
+task remapToIntermediary(type: JavaExec, dependsOn: namedJar) {
+    classpath = files('tools/tiny-remapper-fat.jar')
+    mainClass = 'net.fabricmc.tinyremapper.Main'
+    args = [jarNamed.absolutePath, finalJar.absolutePath,
+            'tools/extended-yarn.tiny', 'named', 'intermediary',
+            jarNamed.absolutePath]
+}
+
+task buildOpen(dependsOn: remapToIntermediary) {
+    doLast {
+        println("Built: " + finalJar)
+        println("Drop it into .minecraft/mods with Fabric Loader >=0.18.2, " +
+                "Fabric API and Fabric Language Kotlin for Minecraft 1.21.11.")
+    }
+}
+
+build.dependsOn buildOpen
+
+// generate wrapper: gradle wrapper --gradle-version 8.14
